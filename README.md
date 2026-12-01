@@ -12,7 +12,7 @@ This is an independent fan-made tool and is not affiliated with Uncanny or Oneoh
 No install or build step. It's plain HTML, CSS and JavaScript.
 
 - **On your computer:** download or clone this repository and open `index.html` in a browser (Chrome, Edge, Firefox or Safari).
-- **Online:** host it with GitHub Pages (Settings → Pages → deploy from the `main` branch, root folder) and share the link.
+- **Online:** [GitHub Page](https://sunposter.github.io/Tranquilizer-Visualizer/)
 
 ## Credits and licences
 
