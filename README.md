@@ -4,7 +4,7 @@ A pixel ecosystem that runs on your own images.
 
 ![Tranquilizer Visualizer: a picture breaking down under an eruption](docs/screenshot.jpg)
 
-Inspired by Uncanny's videos for Oneohtrix Point Never's *D.I.S.* and *Oneohtrix Point Never - Tranquilizer (Full Album Visualiser)*
+Inspired by Uncanny's videos for Oneohtrix Point Never's *D.I.S.* and *Tranquilizer (Full Album Visualiser)*
 
 
 [Oneohtrix Point Never - Tranquilizer (Full Album Visualiser)](https://www.youtube.com/watch?v=3ZMzLZJu6Qg)
