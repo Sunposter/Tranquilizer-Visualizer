@@ -1,0 +1,9 @@
+Sample artwork (sample.jpg, and the same image embedded in sample.js)
+
+Copyright (c) 2026 the artist. All rights reserved.
+
+This image is included only as the visualizer's built-in sample. It is not
+covered by the MIT licence that applies to the code. Please do not copy,
+redistribute or reuse it outside this project without the artist's permission.
+
+You are free to use the visualizer with your own images.
