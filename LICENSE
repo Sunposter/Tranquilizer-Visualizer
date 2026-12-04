@@ -20,5 +20,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-This licence covers the source code only. 
-The sample artwork in assets/sample.jpg and assets/sample.js and The Modern DOS 8x16 font (by Jayvee Enaguas) in assets/ is CC0 1.0 (public domain).
+This licence covers the source code only. The sample artwork in
+assets/sample.jpg and assets/sample.js is not covered; see
+assets/ARTWORK-LICENSE.txt. The Modern DOS 8x16 font in assets/ is
+CC0 1.0 (public domain) by Jayvee Enaguas.

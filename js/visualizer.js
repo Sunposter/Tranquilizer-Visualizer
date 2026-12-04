@@ -24,7 +24,7 @@ const saveSettings = () => { try { localStorage.setItem("pixeco-settings", JSON.
 /* ───────────────────────── materials ───────────────────────── */
 const EMPTY=0, SOLID=1, POWDER=2, WATER=3, GRASS=4, FIRE=5, SMOKE=6, STEAM=7, MOSS=8, EMBER=9, TAN=10, CHALK=11, WET=12,
       ASH=13, CHAR=14, SOIL=15, MUD=16, SANDSTONE=17, SAND=18, GLASS=19, PGAS=20, DYE=21, DYEL=22,
-      LAVA=23, SNOW=24, SNOWP=25, ICE=26, FLOWER=27, OIL=28, SULPHUR=29, FUME=30, ACID=31, METAL=32, RUST=33, PETROL=34, WACID=35, MUSHROOM=36, CORRUPT=37, PVAPOR=38, FEMBER=39, ROOT=40, VINE=41;
+      LAVA=23, SNOW=24, SNOWP=25, ICE=26, FLOWER=27, OIL=28, SULPHUR=29, FUME=30, ACID=31, METAL=32, RUST=33, PETROL=34, WACID=35, MUSHROOM=36, CORRUPT=37, PVAPOR=38, FEMBER=39, ROOT=40, VINE=41, SLIME=42;
 const NT=48, SUPPORT = new Uint8Array(NT), FLAM = new Float32Array(NT), DRIP = new Float32Array(NT), LOOSE = new Uint8Array(NT);
 for (const t of [SOLID,POWDER,GRASS,MOSS,EMBER,TAN,CHALK,WET,ASH,CHAR,SOIL,MUD,SANDSTONE,SAND,GLASS,DYE,DYEL,SNOW,SNOWP,ICE,SULPHUR,METAL,RUST]) SUPPORT[t] = 1;
 FLAM[GRASS]=0.55; FLAM[MOSS]=0.4; FLAM[TAN]=0.32; FLAM[PGAS]=0.7; FLAM[FLOWER]=0.5; FLAM[OIL]=0.75; FLAM[SULPHUR]=0.35; FLAM[PETROL]=0.95; FLAM[PVAPOR]=1.0; FLAM[MUSHROOM]=0.45; FLAM[ROOT]=0.5; FLAM[VINE]=0.55;
@@ -36,9 +36,11 @@ const SLOW = new Uint8Array(NT), DOZE = new Uint8Array(NT);
 // cells that need special drawing (fading gases, oil sheen, glass, glitch); everything else just shows its colour
 const RSPECIAL = new Uint8Array(NT), GLOWT = new Uint8Array(NT);
 for (const t of [SOLID,GRASS,MOSS,EMBER,TAN,CHALK,WET,SOIL,SANDSTONE,DYE,SNOW,ICE,SULPHUR,METAL,RUST]) SLOW[t]=1;
-for (const t of [POWDER,SAND,SNOWP]) DOZE[t]=1;
+for (const t of [POWDER,SAND,SNOWP,SLIME]) DOZE[t]=1;
 SLOW[ROOT]=1; SLOW[VINE]=1;
-for (const t of [SMOKE,STEAM,PGAS,FUME,OIL,PVAPOR,GLASS,CORRUPT,FIRE]) RSPECIAL[t]=1;
+for (const t of [SMOKE,STEAM,PGAS,FUME,OIL,PVAPOR,GLASS,CORRUPT,FIRE,SLIME]) RSPECIAL[t]=1;
+// how the step may skip a cell on three ticks out of four: 1 always (slow-changing), 2 while trapped (life 0), 3 while dozing (life 1)
+const SKIPK=new Uint8Array(NT);
 for (const t of [LAVA,ACID,MUSHROOM,FEMBER]) GLOWT[t]=1;
 // air resistance: how much each falling material sways sideways in the breeze
 const DRIFT = new Float32Array(NT);
@@ -106,7 +108,7 @@ function alloc(w,h){
   gData = gctx.createImageData(W,H); gout = new Uint32Array(gData.data.buffer);
   mask=new Uint8Array(N); mT=new Uint8Array(N); mC=new Uint32Array(N); mL=new Int16Array(N); maskIdx=new Int32Array(0);
   imgData = sctx.createImageData(W,H); out = new Uint32Array(imgData.data.buffer);
-  document.getElementById("st-grid").textContent = `GRID ${W}×${H}`;
+  document.getElementById("st-grid").textContent = `${W}×${H}`;
 }
 
 function classify(r,g,b){
@@ -117,8 +119,8 @@ function classify(r,g,b){
   if (mx===r) h = ((g-b)/d + 6) % 6; else if (mx===g) h = (b-r)/d + 2; else h = (r-g)/d + 4;
   h *= 60;
   if (h>=75 && h<170) return v>0.18 ? GRASS : SOLID;              // greens
-  if (h>=170 && h<265) return WET;                                // blues
-  if ((h>=290 || h<15) && s<0.55 && v>0.55) return PGAS;          // pinks → flammable gas
+  if (h>=170 && h<265) return v>0.55 ? WATER : ICE;              // light blues → water, dark blues → ice
+  if ((h>=290 || h<15) && s<0.55 && v>0.55) return SLIME;         // soft, pastel pinks → slime
   if (h>=290 && h<345) return PGAS;                               // magentas → flammable gas
   if (h>=265 && h<290) return DYE;                                // purples → dye
   if (h<15 || h>=345){                                            // reds
@@ -435,6 +437,38 @@ function updOil(i,x,y,bottom){
   if (rnd() < (onWater ? 1 : 0.55)){
     const d=rnd()<0.5?-1:1, row=y*W; let best=-1;
     for (let s2=1;s2<=(onWater?4:2);s2++){ const nx=x+d*s2; if (nx<0||nx>=W) break; if (gasAt(row+nx)) best=row+nx; else break; }
+    if (best>=0) swap(i,best);
+  }
+}
+function updSlime(i,x,y,bottom){   // thick and sticky: oozes, clings to walls and ceilings, hangs in strands
+  life[i]=0;
+  if (rnd()<0.3) return;
+  const row=y*W;
+  if (y+1<bottom){
+    const j=i+W;
+    if (gasAt(j)){
+      const up = y>0 && type[i-W]===SLIME;
+      const rate = (y>0 && SUPPORT[type[i-W]]) ? 0.04                                   // stuck to a ceiling
+                 : ((x>0 && SUPPORT[type[i-1]]) || (x<W-1 && SUPPORT[type[i+1]])) ? 0.1  // creeping down a wall
+                 : up ? 0.2                                                              // tip of a hanging strand
+                 : ((x>0 && type[i-1]===SLIME) || (x<W-1 && type[i+1]===SLIME)) ? 0.4    // edge of a sagging sheet
+                 : 0.7;                                                                  // a lone drop
+      if (rnd()<rate){
+        swap(i,j);
+        if (up && rnd()>0.025){ let k=i, n=0; while (k>=W && type[k-W]===SLIME && n<30){ swap(k-W,k); k-=W; n++; } }   // drag the strand down; now and then a drop pinches off
+      }
+      return;
+    }
+    if (type[j]===WATER && rnd()<0.04){ swap(i,j); return; }   // slowly sinks through water
+    const gl = x>0 && gasAt(i-1), gr = x<W-1 && gasAt(i+1);
+    if (!gl && !gr && !(x>0 && gasAt(j-1)) && !(x<W-1 && gasAt(j+1))){ life[i]=1; return; }   // buried: nowhere to go, so it naps
+    if (type[j]===SLIME){ let k=j+W, n=0; while (k<N && type[k]===SLIME && n<12){ k+=W; n++; } if (k<N && n<12 && (k/W|0)<bottom && gasAt(k)) return; }   // part of a hanging strand: hold together
+    if (rnd()<0.6){ let d=rnd()<0.5?-1:1; if (!(x+d>=0&&x+d<W&&gasAt(j+d))) d=-d; const nx=x+d; if (nx>=0&&nx<W && gasAt(j+d)){ swap(i,j+d); return; } }
+  }
+  if (rnd()<0.45){   // slowly levels out
+    let d=rnd()<0.5?-1:1; if (!(x+d>=0&&x+d<W&&gasAt(row+x+d))) d=-d;
+    let best=-1;
+    for (let s2=1;s2<=3;s2++){ const nx=x+d*s2; if (nx<0||nx>=W) break; if (gasAt(row+nx)) best=row+nx; else break; }
     if (best>=0) swap(i,best);
   }
 }
@@ -1021,11 +1055,14 @@ function step(){
   if (P.heatFloor) burningFloor(bottom);
   seedMoss(bottom);
   const tk=tick, anyMask = maskIdx.length>0;
+  for (let t=0;t<NT;t++) SKIPK[t] = SLOW[t] ? 1 : t===PGAS ? 2 : DOZE[t] ? 3 : 0;
   for (let y=bottom-1; y>=0; y--){
     const ltr = ((tick+y)&1)===0, row=y*W;
     for (let k=0;k<W;k++){
       const x = ltr ? k : W-1-k, i=row+x, t=type[i];
-      if (t===EMPTY || ((SLOW[t] || (t===PGAS && life[i]===0) || (DOZE[t] && life[i]===1)) && ((x+y+tk)&3)) || stamp[i]===mark || (anyMask && mask[i])) continue;
+      if (t===EMPTY) continue;
+      const sk=SKIPK[t];
+      if ((sk!==0 && ((x+y+tk)&3)!==0 && (sk===1 || life[i]===sk-2)) || stamp[i]===mark || (anyMask && mask[i])) continue;
       switch(t){
         case POWDER: case SAND: updPowder(i,x,y,bottom); break;
         case ASH: updAsh(i,x,y,bottom); break;
@@ -1038,6 +1075,7 @@ function step(){
         case SNOWP: updPowder(i,x,y,bottom); break;
         case FLOWER: updFlower(i,x,y,bottom); break;
         case OIL: updOil(i,x,y,bottom); break;
+        case SLIME: updSlime(i,x,y,bottom); break;
         case PETROL: updPetrol(i,x,y,bottom); break;
         case WACID: updWAcid(i,x,y,bottom); break;
         case MUSHROOM: updMushroom(i,x,y,bottom); break;
@@ -1060,10 +1098,9 @@ function step(){
   updHeat(bottom);
   updVents(bottom);
   updWildfire(bottom);
-  if (maskIdx.length || maskDirty) applyMask();
   updStreaks(bottom);
   if (P.glitch>0 && rnd() < P.glitch*P.glitch*0.08) glitchBand(bottom,false);
-  if (maskIdx.length) applyMask();
+  if (maskIdx.length || maskDirty) applyMask();   // once, after everything that could have disturbed the masked cells
 }
 
 /* ───────────────────────── events ───────────────────────── */
@@ -1170,7 +1207,7 @@ function buildGrain(){
   }
 }
 
-function render(){
+function render(dt=1/60){
   // cells → small buffer
   const ghost=P.ghost, fy=floorY, anyHeat=hotCount>0;
   for (let i=0;i<N;i++){
@@ -1181,6 +1218,9 @@ function render(){
     else if ((t===PGAS && life[i]>0 && life[i]<80) || (t===FUME && life[i]<80)) out[i]=scale(col[i], life[i]/80);
     else if (t===OIL && i+W<N && type[i+W]===WATER){ const x=i%W; out[i]=mix(col[i], RAINBOW[((x+(tick>>2))>>1)%48], 0.5); }
     else if (t===PVAPOR) out[i]=scale(col[i], 0.22*Math.min(1,life[i]/60));
+    else if (t===SLIME){   // glossy top surface and a slow wobbling sheen
+      out[i] = (i>=W && type[i-W]!==SLIME) ? mix(col[i], 0xffffffff, 0.22) : col[i];
+    }
     else if (t===GLASS){   // clear glass: bright rim, see-through-looking middle, a glint sweeping across now and then
       const x=i%W, y=(i/W)|0;
       const edge = (x>0 && type[i-1]!==GLASS) || (x<W-1 && type[i+1]!==GLASS) || (y>0 && type[i-W]!==GLASS) || (i+W<N && type[i+W]!==GLASS);
@@ -1219,8 +1259,8 @@ function render(){
   }
   // ripple: rows slide back and forth in a travelling wave
   const ramp = P.ripple*2.5 + rippleEv*4;
-  rippleEv = Math.max(0, rippleEv - 0.004);
-  ripplePh += 0.09;
+  rippleEv = Math.max(0, rippleEv - 0.24*dt);   // time-based, so the ripple runs at the same pace on 60 Hz and 120 Hz screens
+  ripplePh += 5.4*dt;
   if (ramp > 0.3){
     if (!rippleBuf || rippleBuf.length!==W) rippleBuf = new Uint32Array(W);
     for (let y=0;y<H;y++){
@@ -1340,10 +1380,16 @@ function fillRange(el){
 }
 
 /* ───────────────────────── loop ───────────────────────── */
-let last=performance.now(), fpsAcc=0, fpsN=0, simAcc=0;
+let last=performance.now(), fpsAcc=0, fpsN=0, simAcc=0, drawAcc=0, drawDt=0;
+// frame-rate lock: 60 or 30 draws a second (the simulation keeps the same pace either way); click the FPS readout to switch
+let fpsLock = 60; try { if (localStorage.getItem("pixeco-fpslock")==="30") fpsLock=30; } catch(e){}
+function showFps(fps){ document.getElementById("st-fps").textContent = `${fps==null ? "--" : fps}/${fpsLock} FPS · T ${tick}`; }
+function toggleFpsLock(){ fpsLock = fpsLock===60 ? 30 : 60; try { localStorage.setItem("pixeco-fpslock", String(fpsLock)); } catch(e){} drawAcc=0; fpsAcc=0; fpsN=0; showFps(null); }
+{ const el=document.getElementById("st-fps"); el.addEventListener("click", toggleFpsLock); el.addEventListener("keydown", e=>{ if (e.key==="Enter"||e.key===" "){ e.preventDefault(); e.stopPropagation(); toggleFpsLock(); } }); }
+const STEP_BUDGET=14;   // ms of simulation per frame; past this the sim slows down rather than the animation stuttering
 function frame(now){
   const dt = Math.min(0.1,(now-last)/1000); last=now;
-  fpsAcc+=dt; fpsN++; if (fpsAcc>0.5){ document.getElementById("st-fps").textContent = `${Math.round(fpsN/fpsAcc)} FPS · T ${tick}`; fpsAcc=0; fpsN=0; }
+  fpsAcc+=dt; if (fpsAcc>0.5){ showFps(Math.round(fpsN/fpsAcc)); fpsAcc=0; fpsN=0; }
   if (running){
     if (reveal < H){
       reveal += dt * H / P.fadeSecs;
@@ -1353,11 +1399,21 @@ function frame(now){
     }
     if (!holding){
       simAcc += dt * 60 * P.speed;
-      let n=0; while (simAcc >= 1 && n < 12){ step(); simAcc -= 1; n++; }
+      const t0=performance.now();
+      let n=0; while (simAcc >= 1 && n < 12){
+        step(); simAcc -= 1; n++;
+        if (performance.now()-t0 > STEP_BUDGET){ simAcc = Math.min(simAcc, 1); break; }   // out of time this frame
+      }
       if (simAcc > 3) simAcc = 0;   // machine can't keep up: drop the backlog instead of stalling
     }
   }
-  render();
+  // draw at most fpsLock times a second: high-refresh screens (120/144 Hz) would otherwise redraw identical frames
+  const fi = 1/fpsLock;
+  drawAcc += dt; drawDt += dt;
+  if (drawAcc >= fi - 0.002){
+    drawAcc = Math.min(drawAcc - fi, fi); if (drawAcc<0) drawAcc=0;
+    render(drawDt); drawDt=0; fpsN++;
+  }
   requestAnimationFrame(frame);
 }
 
@@ -1366,7 +1422,7 @@ let tool="fire", painting=false;
 // the full palette: every material in the sim. d = density per stroke; over = may paint over existing cells
 const ALL_BRUSHES = [
   ["fire","Fire"], ["water","Water"], ["lava","Lava"], ["oil","Oil"],
-  ["m:petrol","Petrol"], ["acid","Acid"], ["m:acidrain","AcidRn"], ["snow","Snow"],
+  ["m:petrol","Petrol"], ["m:slime","Slime"], ["acid","Acid"], ["m:acidrain","AcidRn"], ["snow","Snow"],
   ["m:ice","Ice"], ["steam","Steam"], ["m:smoke","Smoke"], ["gas","Gas"],
   ["m:fume","Fumes"], ["m:sand","Sand"], ["m:sandstone","Sndstn"], ["m:soil","Soil"],
   ["m:mud","Mud"], ["m:rock","Rock"], ["m:metal","Metal"], ["m:rust","Rust"],
@@ -1377,6 +1433,7 @@ const ALL_BRUSHES = [
 ];
 const MAT = {
   petrol:   { t:()=>PETROL,   c:()=>jit(pack(158,26,16),0.15), d:0.55 },
+  slime:    { t:()=>SLIME,    c:()=>jit(pack(238,138,190),0.12), d:0.7 },
   acidrain: { t:()=>WACID,    c:()=>jit(pick(WACIDC),0.1), l:()=> (400+rnd()*400)|0, d:0.25 },
   ice:      { t:()=>ICE,      c:()=>iceCol(), d:1 },
   smoke:    { t:()=>SMOKE,    c:()=>pick(SMOKEC), l:()=> (80+rnd()*120)|0, d:0.5 },

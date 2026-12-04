@@ -40,7 +40,9 @@
   #panel .scroll{flex:1;overflow-y:auto;scrollbar-width:none;margin:0 var(--k)}
   #panel .scroll::-webkit-scrollbar{display:none}
   #panel .inner{padding:calc(var(--k)*2) calc(var(--k)*6) calc(var(--k)*8)}
-  #status{display:flex;justify-content:space-between;padding:calc(var(--k)*3) calc(var(--k)*6) calc(var(--k)*4);
+  #st-fps{cursor:pointer;margin-left:calc(var(--k)*8)}
+  #st-fps:hover{color:#fff}
+#status{display:flex;justify-content:space-between;padding:calc(var(--k)*3) calc(var(--k)*6) calc(var(--k)*4);
           border-top:var(--k) solid var(--ink);margin:0 var(--k) var(--k);color:var(--dim)}
 
   h3{margin:calc(var(--k)*10) 0 calc(var(--k)*4);font:inherit;font-weight:normal;display:flex;gap:calc(var(--k)*8);text-transform:uppercase}
