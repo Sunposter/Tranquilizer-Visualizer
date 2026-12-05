@@ -1,5 +1,7 @@
 /* Tranquilizer Visualizer — simulation, rendering and controls.
-   A falling-sand style ecosystem that runs on any image, drawn as glowing cells. */
+   A falling-sand style ecosystem that runs on any image, drawn as glowing cells.
+   The heavy per-cell work runs in wasm/sim.c (compiled to WebAssembly, loaded from js/sim-wasm.js);
+   the JavaScript versions here are the automatic fallback. */
 (() => {
 "use strict";
 
@@ -80,6 +82,39 @@ const pick = a => a[(rnd()*a.length)|0];
 const jit = (c, amt) => { const f = 1 + (rnd()-0.5)*amt; return pack(Math.min(255,R(c)*f), Math.min(255,G(c)*f), Math.min(255,B(c)*f)); };
 const DX = [-1,0,1,-1,1,-1,0,1], DY = [-1,-1,-1,0,0,1,1,1];
 
+/* ───────────────────────── WebAssembly core ───────────────────────── */
+// The per-cell simulation and pixel painting run in a small C module compiled to WebAssembly (wasm/sim.c).
+// The grids live in its memory and JavaScript views them directly, so events, brushes and masking work on the same data.
+// If WebAssembly is unavailable or blocked, everything runs on the JavaScript versions below instead.
+let SIM=null, SIMbuf=null, HSv=null, PRv=null, SPKv=null;
+async function bootWasm(){
+  try {
+    if (new URLSearchParams(location.search).has("js")) return false;   // ?js forces the JavaScript engine (for comparison)
+    const src = window.SIM_WASM_B64 || (typeof SIM_WASM_B64_INLINE!=="undefined" ? SIM_WASM_B64_INLINE : "");
+    if (!src || typeof WebAssembly!=="object") return false;
+    const bin = Uint8Array.from(atob(src), c=>c.charCodeAt(0));
+    const { instance } = await WebAssembly.instantiate(bin, { env: { pow: Math.pow } });
+    const e = instance.exports; e.init();
+    const buf = e.memory.buffer;
+    // share the material tables and the random-number table
+    new Uint8Array(buf, e.p_SUPPORT(), NT).set(SUPPORT); new Uint8Array(buf, e.p_LOOSE(), NT).set(LOOSE);
+    new Uint8Array(buf, e.p_SLOW(), NT).set(SLOW);       new Uint8Array(buf, e.p_DOZE(), NT).set(DOZE);
+    new Uint8Array(buf, e.p_RSPECIAL(), NT).set(RSPECIAL); new Uint8Array(buf, e.p_GLOWT(), NT).set(GLOWT);
+    new Float32Array(buf, e.p_FLAM(), NT).set(FLAM);     new Float32Array(buf, e.p_DRIP(), NT).set(DRIP); new Float32Array(buf, e.p_DRIFT(), NT).set(DRIFT);
+    const rt = new Float32Array(buf, e.p_RT(), RTN); for (let k=0;k<RTN;k++) rt[k]=RT[(k*7919+13)&(RTN-1)];   // same numbers, different order
+    const wr = new Int8Array(buf, e.p_wind(), 2048); wr.set(windRow); windRow = wr;
+    HSv = new Int32Array(buf, e.p_HS(), 8); PRv = new Float64Array(buf, e.p_PR(), 16); SPKv = new Float32Array(buf, e.p_SPK(), 6*4096);
+    SIM = e; SIMbuf = buf;
+    return true;
+  } catch (err) { console.warn("WebAssembly core unavailable, using JavaScript:", err); SIM=null; return false; }
+}
+function simParams(){
+  PRv[0]=P.drip; PRv[1]=P.moss; PRv[2]=P.grow; PRv[3]=P.spread; PRv[4]=P.heat; PRv[5]=P.erode; PRv[6]=P.condense;
+  PRv[7]=wildfire; PRv[8]=mossBoost; PRv[9]=maskIdx.length>0 ? 1 : 0;
+}
+const pushHeat = () => { HSv[0]=hotCount; HSv[1]=heatY0; HSv[2]=heatY1; };
+const pullHeat = () => { hotCount=HSv[0]; heatY0=HSv[1]; heatY1=HSv[2]; };
+
 /* ───────────────────────── world ───────────────────────── */
 let W=480, H=320, N=W*H;
 let type, col, life, stamp, srcType, srcCol, out, imgData;
@@ -99,16 +134,37 @@ let heat, hotCount=0, heatY0=0, heatY1=4096, mask, mT, mC, mL, maskIdx=new Int32
 
 function alloc(w,h){
   W=w; H=h; N=W*H;
-  type=new Uint8Array(N); col=new Uint32Array(N); life=new Int16Array(N); stamp=new Uint8Array(N); heat=new Uint8Array(N); hotCount=0;
-  srcType=new Uint8Array(N); srcCol=new Uint32Array(N);
+  if (SIM){
+    if (N > SIM.maxn()) throw new Error("grid too large for the WebAssembly core");
+    const b=SIMbuf, e=SIM;
+    type=new Uint8Array(b,e.p_type(),N); col=new Uint32Array(b,e.p_col(),N); life=new Int16Array(b,e.p_life(),N);
+    stamp=new Uint8Array(b,e.p_stamp(),N); heat=new Uint8Array(b,e.p_heat(),N);
+    srcType=new Uint8Array(b,e.p_srcType(),N); srcCol=new Uint32Array(b,e.p_srcCol(),N);
+    for (const a of [type,col,life,stamp,heat,srcType,srcCol]) a.fill(0);
+  } else {
+    type=new Uint8Array(N); col=new Uint32Array(N); life=new Int16Array(N); stamp=new Uint8Array(N); heat=new Uint8Array(N);
+    srcType=new Uint8Array(N); srcCol=new Uint32Array(N);
+  }
+  hotCount=0;
   small.width=W; small.height=H; bloomC.width=W; bloomC.height=H;
   glowC.width=W; glowC.height=H; glowB.width=W; glowB.height=H;
   bloomH.width=Math.max(1,W>>1); bloomH.height=Math.max(1,H>>1); glowH.width=bloomH.width; glowH.height=bloomH.height;
   glowQ.width=Math.max(1,W>>2); glowQ.height=Math.max(1,H>>2);
-  gData = gctx.createImageData(W,H); gout = new Uint32Array(gData.data.buffer);
-  mask=new Uint8Array(N); mT=new Uint8Array(N); mC=new Uint32Array(N); mL=new Int16Array(N); maskIdx=new Int32Array(0);
-  imgData = sctx.createImageData(W,H); out = new Uint32Array(imgData.data.buffer);
-  document.getElementById("st-grid").textContent = `${W}×${H}`;
+  if (SIM){
+    const b=SIMbuf, e=SIM;
+    gData = new ImageData(new Uint8ClampedArray(b, e.p_gout(), N*4), W, H); gout = new Uint32Array(b, e.p_gout(), N);
+    mask=new Uint8Array(b,e.p_mask(),N); mT=new Uint8Array(b,e.p_mT(),N); mC=new Uint32Array(b,e.p_mC(),N); mL=new Int16Array(b,e.p_mL(),N);
+    for (const a of [gout,mask,mT,mC,mL]) a.fill(0);
+    imgData = new ImageData(new Uint8ClampedArray(b, e.p_out(), N*4), W, H); out = new Uint32Array(b, e.p_out(), N);
+  } else {
+    gData = gctx.createImageData(W,H); gout = new Uint32Array(gData.data.buffer);
+    mask=new Uint8Array(N); mT=new Uint8Array(N); mC=new Uint32Array(N); mL=new Int16Array(N);
+    imgData = sctx.createImageData(W,H); out = new Uint32Array(imgData.data.buffer);
+  }
+  maskIdx=new Int32Array(0);
+  const stg=document.getElementById("st-grid");
+  stg.textContent = `${W}×${H}` + (SIM ? " WASM" : "") + (GLR ? "+GL" : "");
+  stg.title = (SIM ? "Simulation: WebAssembly" : "Simulation: JavaScript") + " · " + (GLR ? "Drawing: WebGL2" : "Drawing: canvas");
 }
 
 function classify(r,g,b){
@@ -1055,6 +1111,23 @@ function step(){
   if (P.heatFloor) burningFloor(bottom);
   seedMoss(bottom);
   const tk=tick, anyMask = maskIdx.length>0;
+  if (SIM){
+    simParams(); pushHeat();
+    SIM.cells(W, H, bottom, tick, mark);
+    pullHeat(); fumeCount = HSv[3];
+    for (let n=0, m=HSv[4]; n<m; n++){ const o=n*6; sparks.push({ x:SPKv[o], y:SPKv[o+1], vx:SPKv[o+2], vy:SPKv[o+3], l:300, debris:true, c: ((SPKv[o+5]<<16) | SPKv[o+4]) >>> 0 }); }
+  } else stepCellsJS(bottom, tk, anyMask);
+  updSparks(bottom);
+  updEruption(bottom);
+  if (SIM){ pushHeat(); SIM.heatstep(W, H, bottom, tick, mark); pullHeat(); } else updHeat(bottom);
+  updVents(bottom);
+  updWildfire(bottom);
+  updStreaks(bottom);
+  if (P.glitch>0 && rnd() < P.glitch*P.glitch*0.08) glitchBand(bottom,false);
+  if (maskIdx.length || maskDirty) applyMask();   // once, after everything that could have disturbed the masked cells
+}
+// the JavaScript version of the per-cell pass (used when WebAssembly isn't available)
+function stepCellsJS(bottom, tk, anyMask){
   for (let t=0;t<NT;t++) SKIPK[t] = SLOW[t] ? 1 : t===PGAS ? 2 : DOZE[t] ? 3 : 0;
   for (let y=bottom-1; y>=0; y--){
     const ltr = ((tick+y)&1)===0, row=y*W;
@@ -1093,14 +1166,6 @@ function step(){
       }
     }
   }
-  updSparks(bottom);
-  updEruption(bottom);
-  updHeat(bottom);
-  updVents(bottom);
-  updWildfire(bottom);
-  updStreaks(bottom);
-  if (P.glitch>0 && rnd() < P.glitch*P.glitch*0.08) glitchBand(bottom,false);
-  if (maskIdx.length || maskDirty) applyMask();   // once, after everything that could have disturbed the masked cells
 }
 
 /* ───────────────────────── events ───────────────────────── */
@@ -1159,7 +1224,151 @@ const EV = {
 };
 
 /* ───────────────────────── rendering ───────────────────────── */
-const view = document.getElementById("view"), vctx = view.getContext("2d");
+let view = document.getElementById("view");
+/* ───────────────────────── WebGL2 renderer ─────────────────────────
+   Draws the frame on the graphics card in one pass: crisp cells × the cell-gap tile + bloom + glow + grain,
+   then the registration dots. The bloom/glow blur uses the same half- and quarter-size averaging as the
+   canvas version, and the cell tile is drawn by the same canvas code, so both renderers look the same.
+   Falls back to the 2D canvas renderer if WebGL2 isn't available (add ?canvas to the address to force it). */
+function makeGL(cv){
+  const q = new URLSearchParams(location.search);
+  if (q.has("canvas")) return null;
+  // check on a throwaway canvas first: once the real canvas has a WebGL context it can't fall back to 2D
+  try {
+    const pg = document.createElement("canvas").getContext("webgl2");
+    if (!pg) return null;
+    const dbg = pg.getExtension("WEBGL_debug_renderer_info");
+    const name = String(dbg ? pg.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : pg.getParameter(pg.RENDERER));
+    pg.getExtension("WEBGL_lose_context")?.loseContext();
+    // a software-emulated GPU (no hardware acceleration) is far slower than the canvas renderer, so use that instead
+    if (!q.has("gl") && /swiftshader|llvmpipe|softpipe|software|basic render/i.test(name)) return null;
+  } catch(e){ return null; }
+  const gl = cv.getContext("webgl2", { alpha:false, antialias:false, depth:false, stencil:false, premultipliedAlpha:false, preserveDrawingBuffer:false, powerPreference:"high-performance" });
+  if (!gl) return null;
+  const VS = `#version 300 es
+const vec2 Q[3]=vec2[3](vec2(-1,-1),vec2(3,-1),vec2(-1,3));
+void main(){ gl_Position=vec4(Q[gl_VertexID],0.,1.); }`;
+  const MIXDOWN = `#version 300 es
+precision highp float;
+uniform sampler2D A, B; uniform vec2 size; uniform float ga, gb;
+out vec4 o;
+void main(){ vec2 uv=gl_FragCoord.xy/size; vec3 c=texture(A,uv).rgb*ga; if (gb>0.) c+=texture(B,uv).rgb*gb; o=vec4(min(c,1.),1.); }`;
+  const FINAL = `#version 300 es
+precision highp float; precision highp int;
+uniform sampler2D cells, bloom, maskT, grainT;
+uniform vec2 canvas; uniform int px, useMask, useBloom; uniform float grainA; uniform ivec2 grainOff;
+out vec4 o;
+void main(){
+  vec2 top = vec2(gl_FragCoord.x, canvas.y - gl_FragCoord.y);
+  ivec2 pp = ivec2(floor(top)), c = pp / px;
+  vec3 col = texelFetch(cells, c, 0).rgb;
+  if (useMask==1) col *= texelFetch(maskT, pp - c*px, 0).rgb;
+  if (useBloom==1) col += texture(bloom, top/canvas).rgb;
+  col = min(col, 1.);
+  if (grainA>0.){
+    vec3 g = texelFetch(grainT, (pp - grainOff) & 255, 0).rgb;
+    vec3 ov = mix(2.*col*g, 1.-2.*(1.-col)*(1.-g), step(0.5, col));
+    col = mix(col, ov, grainA);
+  }
+  o = vec4(col, 1.);
+}`;
+  const RECT_VS = `#version 300 es
+in vec2 p; void main(){ gl_Position=vec4(p,0.,1.); }`;
+  const RECT_FS = `#version 300 es
+precision mediump float; uniform vec4 c; out vec4 o; void main(){ o=c; }`;
+  const sh=(t,src)=>{ const x=gl.createShader(t); gl.shaderSource(x,src); gl.compileShader(x); if (!gl.getShaderParameter(x,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(x)); return x; };
+  const prog=(vs,fs)=>{ const p=gl.createProgram(); gl.attachShader(p,sh(gl.VERTEX_SHADER,vs)); gl.attachShader(p,sh(gl.FRAGMENT_SHADER,fs)); gl.linkProgram(p);
+    if (!gl.getProgramParameter(p,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    const u={}; const n=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS); for (let k=0;k<n;k++){ const a=gl.getActiveUniform(p,k); u[a.name]=gl.getUniformLocation(p,a.name); } return {p,u}; };
+  let R;
+  function setup(){
+    R = { mix:prog(VS,MIXDOWN), fin:prog(VS,FINAL), rect:prog(RECT_VS,RECT_FS), vao:gl.createVertexArray(), rvao:gl.createVertexArray(), rbuf:gl.createBuffer(),
+          W:0, H:0, tex:{}, fbo:{}, maskKey:"", grainN:0, dotsKey:"", dotsN:0 };
+    gl.bindVertexArray(R.rvao); gl.bindBuffer(gl.ARRAY_BUFFER, R.rbuf);
+    const loc=gl.getAttribLocation(R.rect.p,"p"); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+    gl.bindVertexArray(null);
+    for (const k of ["mask","grain"]) R.tex[k]=newTex(1,1,gl.NEAREST);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  }
+  function newTex(w,h,filter){
+    const t=gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D,t);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,filter); gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,filter);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+    gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA8,w,h); return t;
+  }
+  function target(name,w,h){
+    const t=newTex(w,h,gl.LINEAR), f=gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER,f); gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+    if (R.tex[name]) gl.deleteTexture(R.tex[name]); if (R.fbo[name]) gl.deleteFramebuffer(R.fbo[name]);
+    R.tex[name]=t; R.fbo[name]=f;
+  }
+  function size(w,h){
+    if (R.W===w && R.H===h) return;
+    for (const k of ["cells","glow"]){ if (R.tex[k]) gl.deleteTexture(R.tex[k]); R.tex[k]=newTex(w,h,gl.LINEAR); }
+    const hw=Math.max(1,w>>1), hh=Math.max(1,h>>1), qw=Math.max(1,w>>2), qh=Math.max(1,h>>2);
+    target("bloom",hw,hh); target("glowH",hw,hh); target("glowQ",qw,qh);
+    R.W=w; R.H=h; R.hw=hw; R.hh=hh; R.qw=qw; R.qh=qh;
+  }
+  function bindT(unit, tex){ gl.activeTexture(gl.TEXTURE0+unit); gl.bindTexture(gl.TEXTURE_2D, tex); }
+  function pass(fbo, w, h, A, B, ga, gb){
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.viewport(0,0,w,h);
+    gl.useProgram(R.mix.p); bindT(0,A); bindT(1,B||A);
+    gl.uniform1i(R.mix.u.A,0); gl.uniform1i(R.mix.u.B,1); gl.uniform2f(R.mix.u.size,w,h); gl.uniform1f(R.mix.u.ga,ga); gl.uniform1f(R.mix.u.gb,gb);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+  }
+  const api = {
+    lost:false,
+    setMask(tile, key){ if (R.maskKey===key) return; R.maskKey=key; gl.deleteTexture(R.tex.mask); R.tex.mask=newTex(tile.width,tile.height,gl.NEAREST);
+      gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,gl.RGBA,gl.UNSIGNED_BYTE,tile); },
+    // f: { w,h, cw,ch, px, cells:Uint8Array, glow:Uint8Array|null, bloom, glow strength, useMask, grainA, grainTile, grainOff:[x,y], dots:[[x,y,s],...] }
+    draw(f){
+      if (api.lost) return;
+      size(f.w, f.h);
+      bindT(0, R.tex.cells); gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,f.w,f.h,gl.RGBA,gl.UNSIGNED_BYTE,f.cells);
+      const a1 = f.bloom>0 ? Math.min(1, f.bloom*0.55) : 0, a2 = f.glowOn ? Math.min(1, f.glow*0.8) : 0;
+      gl.bindVertexArray(R.vao); gl.disable(gl.BLEND);
+      const useBloom = a1>0 || a2>0;
+      if (a2>0){
+        bindT(0, R.tex.glow); gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,f.w,f.h,gl.RGBA,gl.UNSIGNED_BYTE,f.glowPix);
+        pass(R.fbo.glowH, R.hw, R.hh, R.tex.glow, null, 1, 0);
+        pass(R.fbo.glowQ, R.qw, R.qh, R.tex.glowH, null, 1, 0);
+      }
+      if (useBloom) pass(R.fbo.bloom, R.hw, R.hh, R.tex.cells, a2>0 ? R.tex.glowQ : null, a1, a2);
+      if (f.grainA>0 && f.grainTile && R.grainTile!==f.grainTile){ gl.deleteTexture(R.tex.grain); R.tex.grain=newTex(256,256,gl.NEAREST); gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,gl.RGBA,gl.UNSIGNED_BYTE,f.grainTile); R.grainTile=f.grainTile; }
+      gl.bindFramebuffer(gl.FRAMEBUFFER,null); gl.viewport(0,0,f.cw,f.ch);
+      const F=R.fin; gl.useProgram(F.p);
+      bindT(0,R.tex.cells); bindT(1,R.tex.bloom); bindT(2,R.tex.mask); bindT(3,R.tex.grain);
+      gl.uniform1i(F.u.cells,0); gl.uniform1i(F.u.bloom,1); gl.uniform1i(F.u.maskT,2); gl.uniform1i(F.u.grainT,3);
+      gl.uniform2f(F.u.canvas,f.cw,f.ch); gl.uniform1i(F.u.px,f.px); gl.uniform1i(F.u.useMask,f.useMask?1:0); gl.uniform1i(F.u.useBloom,useBloom?1:0);
+      gl.uniform1f(F.u.grainA, f.grainA); gl.uniform2i(F.u.grainOff, f.grainOff[0], f.grainOff[1]);
+      gl.drawArrays(gl.TRIANGLES,0,3);
+      // registration dots: a soft halo, then the dot
+      if (f.dots && f.dots.length){
+        const key=f.dotsKey;
+        if (R.dotsKey!==key){
+          const v=new Float32Array(f.dots.length*24), X=x=>x/f.cw*2-1, Y=y=>1-y/f.ch*2; let o=0;
+          const quad=(x,y,w,h)=>{ const a=X(x),b=Y(y),c=X(x+w),d=Y(y+h); v.set([a,b,c,b,a,d, a,d,c,b,c,d],o); o+=12; };
+          for (const [x,y,s] of f.dots) quad(x-1,y-1,s+2,s+2);
+          for (const [x,y,s] of f.dots) quad(x,y,s,s);
+          gl.bindBuffer(gl.ARRAY_BUFFER,R.rbuf); gl.bufferData(gl.ARRAY_BUFFER,v,gl.STATIC_DRAW); R.dotsKey=key; R.dotsN=f.dots.length;
+        }
+        gl.useProgram(R.rect.p); gl.bindVertexArray(R.rvao);
+        gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.uniform4f(R.rect.u.c, 230/255,230/255,230/255,0.25); gl.drawArrays(gl.TRIANGLES,0,R.dotsN*6);
+        gl.uniform4f(R.rect.u.c, 230/255,230/255,230/255,1);    gl.drawArrays(gl.TRIANGLES,R.dotsN*6,R.dotsN*6);
+        gl.disable(gl.BLEND); gl.bindVertexArray(null);
+      }
+    }
+  };
+  cv.addEventListener("webglcontextlost", e=>{ e.preventDefault(); api.lost=true; });
+  cv.addEventListener("webglcontextrestored", ()=>{ setup(); api.lost=false; maskKey=""; });
+  try { setup(); } catch(err){ console.warn("WebGL2 renderer failed, using canvas:", err); return "replace"; }
+  return api;
+}
+let GLR = makeGL(view);
+if (GLR==="replace"){ const f=view.cloneNode(false); view.replaceWith(f); view=f; GLR=null; }   // this canvas already holds a WebGL context: swap in a fresh one for 2D
+const vctx = GLR ? null : view.getContext("2d");
 let lastSoft="", PX=4, CW=0, CH=0, dpr=1, maskPat=null, grainTiles=[], maskKey="";
 
 const DETAIL_MAX = { high: 8, normal: 5, fast: 3 };   // max device pixels per cell
@@ -1194,7 +1403,7 @@ function buildMask(){
     x.fillStyle=g;
   } else x.fillStyle="#fff";
   x.fillRect(0,0,s,s);
-  maskPat = vctx.createPattern(c,"repeat");
+  if (GLR) GLR.setMask(c, key); else maskPat = vctx.createPattern(c,"repeat");
 }
 
 function buildGrain(){
@@ -1203,14 +1412,15 @@ function buildGrain(){
     const c=document.createElement("canvas"); c.width=c.height=256; const x=c.getContext("2d");
     const d=x.createImageData(256,256), u=new Uint32Array(d.data.buffer);
     for (let i=0;i<u.length;i++){ const v=(Math.random()*255)|0; u[i]=pack(v,v,v); }
-    x.putImageData(d,0,0); grainTiles.push(vctx.createPattern(c,"repeat"));
+    x.putImageData(d,0,0); grainTiles.push(GLR ? c : vctx.createPattern(c,"repeat"));
   }
 }
 
 function render(dt=1/60){
   // cells → small buffer
   const ghost=P.ghost, fy=floorY, anyHeat=hotCount>0;
-  for (let i=0;i<N;i++){
+  if (SIM) SIM.paint(W, H, tick, anyHeat?1:0);
+  else for (let i=0;i<N;i++){
     const t=type[i];
     if (t===EMPTY){ out[i]=0xff000000; continue; }
     if (!RSPECIAL[t]){ out[i] = (anyHeat && heat[i]>3) ? heatTint(col[i], heat[i]) : col[i]; continue; }   // ordinary cell
@@ -1270,17 +1480,19 @@ function render(dt=1/60){
       for (let x=0;x<W;x++){ const sx=x-off; out[row+x] = (sx>=0&&sx<W) ? rippleBuf[sx] : 0xff000000; }
     }
   }
-  sctx.putImageData(imgData,0,0);
+  if (!GLR) sctx.putImageData(imgData,0,0);
   // glow source: only lava and acid
   let anyGlow=false;
   if (P.glow>0){
     const hh=hotCount>0;
-    for (let i=0;i<N;i++){ if (GLOWT[type[i]] || (hh && heat[i]>90)){ gout[i]=out[i]; anyGlow=true; } else gout[i]=0xff000000; }
+    if (SIM) anyGlow = SIM.glowfill(W, H, hh?1:0)===1;
+    else for (let i=0;i<N;i++){ if (GLOWT[type[i]] || (hh && heat[i]>90)){ gout[i]=out[i]; anyGlow=true; } else gout[i]=0xff000000; }
     if (eruption){ anyGlow=true; for (const j of eruption.jets){ const top=Math.max(0,fy-j.h); for (let y=fy-1;y>=top;y--) gout[y*W+j.x]=out[y*W+j.x]; } }
-    if (anyGlow) gctx.putImageData(gData,0,0);
+    if (anyGlow && !GLR) gctx.putImageData(gData,0,0);
     if (anyGlow && P.glow<=0) anyGlow=false;
   }
 
+  if (GLR){ drawGL(anyGlow); return; }
   // upscale crisp
   const c=vctx;
   c.globalCompositeOperation="source-over"; c.globalAlpha=1; c.filter="none";
@@ -1328,6 +1540,26 @@ function render(dt=1/60){
       c.fillStyle="#e6e6e6"; c.fillRect(cx*PX, cy*PX, s, s);
     }
   }
+  const sf = P.soft>0 ? `blur(${P.soft}px)` : "none";
+  if (sf!==lastSoft){ view.style.filter=sf; lastSoft=sf; }
+}
+
+function dotRects(){
+  const cols = Math.max(4, Math.round(12*(W/H)/1.5)), rows = 8;
+  const gap = Math.max(PX>=3?1:0, Math.round(PX*P.gap)), s=Math.max(1,PX-gap), r=[];
+  for (let j=0;j<rows;j++) for (let i=0;i<cols;i++){ const cx=Math.floor((i+0.5)*W/cols), cy=Math.floor((j+0.5)*H/rows); r.push([cx*PX, cy*PX, s]); }
+  return r;
+}
+let dotCache=null, dotCacheKey="";
+function drawGL(anyGlow){
+  const useMask = PX>=2 && (P.gap>0 || P.shade>0);
+  if (useMask) buildMask();
+  let dots=null, dk="";
+  if (P.dots){ dk=`${W}|${H}|${PX}|${P.gap}|${CW}|${CH}`; if (dk!==dotCacheKey){ dotCache=dotRects(); dotCacheKey=dk; } dots=dotCache; }
+  const grainA = (P.grain>0 && grainTiles.length) ? P.grain*0.4 : 0;
+  GLR.draw({ w:W, h:H, cw:CW, ch:CH, px:PX, cells:new Uint8Array(out.buffer, out.byteOffset, N*4),
+    glowOn:anyGlow, glowPix: anyGlow ? new Uint8Array(gout.buffer, gout.byteOffset, N*4) : null, bloom:P.bloom, glow:P.glow, useMask,
+    grainA, grainTile: grainA>0 ? grainTiles[tick&3] : null, grainOff:[(Math.random()*256)|0, (Math.random()*256)|0], dots, dotsKey:dk });
   const sf = P.soft>0 ? `blur(${P.soft}px)` : "none";
   if (sf!==lastSoft){ view.style.filter=sf; lastSoft=sf; }
 }
@@ -1383,7 +1615,7 @@ function fillRange(el){
 let last=performance.now(), fpsAcc=0, fpsN=0, simAcc=0, drawAcc=0, drawDt=0;
 // frame-rate lock: 60 or 30 draws a second (the simulation keeps the same pace either way); click the FPS readout to switch
 let fpsLock = 60; try { if (localStorage.getItem("pixeco-fpslock")==="30") fpsLock=30; } catch(e){}
-function showFps(fps){ document.getElementById("st-fps").textContent = `${fps==null ? "--" : fps}/${fpsLock} FPS · T ${tick}`; }
+function showFps(fps){ document.getElementById("st-fps").textContent = `${fps==null ? "--" : fps}/${fpsLock} FPS`; }
 function toggleFpsLock(){ fpsLock = fpsLock===60 ? 30 : 60; try { localStorage.setItem("pixeco-fpslock", String(fpsLock)); } catch(e){} drawAcc=0; fpsAcc=0; fpsN=0; showFps(null); }
 { const el=document.getElementById("st-fps"); el.addEventListener("click", toggleFpsLock); el.addEventListener("keydown", e=>{ if (e.key==="Enter"||e.key===" "){ e.preventDefault(); e.stopPropagation(); toggleFpsLock(); } }); }
 const STEP_BUDGET=14;   // ms of simulation per frame; past this the sim slows down rather than the animation stuttering
@@ -1657,7 +1889,7 @@ function download(blob, name){
   setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove(); }, 2000);
 }
 const stamp8 = () => new Date().toISOString().slice(0,19).replace(/[:T]/g,"-");
-function snapshot(){ view.toBlob(b=>b && download(b, `tranquilizer-visualizer-${stamp8()}.png`), "image/png"); }
+function snapshot(){ if (GLR) render(0); view.toBlob(b=>b && download(b, `tranquilizer-visualizer-${stamp8()}.png`), "image/png"); }
 document.getElementById("snap").onclick=snapshot;
 
 let recorder=null, chunks=[];
@@ -1696,6 +1928,7 @@ addEventListener("keydown", e=>{
 addEventListener("resize", ()=>{ setUIScale(); resize(); });
 
 /* ───────────────────────── boot ───────────────────────── */
+bootWasm().then(()=>{
 { const [w,h]=resSel.value.split("x").map(Number); alloc(w||480,h||320); }
 document.querySelectorAll('#panel select').forEach(makeCycler);
 makeSections();
@@ -1703,4 +1936,5 @@ setUIScale(); resize(); buildGrain(); syncUI();
 sourceImage = null; restart();
 loadSample();
 requestAnimationFrame(frame);
+});
 })();
